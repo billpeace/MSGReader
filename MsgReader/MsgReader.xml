@@ -4634,10 +4634,21 @@
                 It will contain null when the codepage could not be read from the <see cref="T:MsgReader.Outlook.Storage.Message" />
             </summary>
         </member>
+        <member name="F:MsgReader.Outlook.Storage._containsAnsiBodyStream">
+            <summary>
+                Indicates whether this storage contains an ANSI body stream.
+            </summary>
+        </member>
         <member name="F:MsgReader.Outlook.Storage._parentMessageCodepage">
             <summary>
                 Contains the parent's <see cref="T:System.Text.Encoding" /> to use as a fallback when this storage
                 doesn't have its own codepage property (e.g., for attachments)
+            </summary>
+        </member>
+        <member name="F:MsgReader.Outlook.Storage.ReplacementCharacter">
+            <summary>
+                The Unicode replacement character that a decoder emits for byte sequences that are invalid in the
+                chosen <see cref="T:System.Text.Encoding" />. Used to detect a wrongly declared code page for PT_STRING8 streams.
             </summary>
         </member>
         <member name="P:MsgReader.Outlook.Storage.FileAccess">
@@ -4731,6 +4742,31 @@
             <param name="streamEncoding"> The encoding to decode the stream data with. </param>
             <returns> The data in the specified stream as a string. </returns>
         </member>
+        <member name="M:MsgReader.Outlook.Storage.GetString8StreamAsString(System.String)">
+            <summary>
+                Gets a <see cref="F:MsgReader.Outlook.PropertyType.PT_STRING8" /> (ANSI) stream as a string, decoding it with the
+                <see cref="P:MsgReader.Outlook.Storage.MessageCodePage" />.
+            </summary>
+            <remarks>
+                Some producers tag a message as UTF-8 (<c>PR_INTERNET_CPID</c> = 65001) while the PT_STRING8 streams
+                actually contain bytes in their own ANSI/DBCS code page (e.g. GBK). Strict UTF-8 decoding then yields
+                U+FFFD replacement characters. Outlook ignores the unreliable code page in that situation and falls back
+                to the system ANSI code page; this method mirrors that behaviour so such file names / display names are
+                read correctly. The fallback is only applied when it produces a result without replacement characters,
+                so well-formed messages are never affected.
+            </remarks>
+            <param name="streamName"> Name of the stream to get string data for. </param>
+            <returns> The data in the specified stream as a string. </returns>
+        </member>
+        <member name="M:MsgReader.Outlook.Storage.ResolveSystemAnsiEncoding">
+            <summary>
+                Resolves the ANSI code page <see cref="T:System.Text.Encoding" /> of the current culture. Note that on .NET (Core)
+                <see cref="P:System.Text.Encoding.Default" /> always returns UTF-8 and therefore cannot be used here; the ANSI code
+                page is taken from <see cref="P:System.Globalization.TextInfo.ANSICodePage" /> instead. Resolved on each use so that it
+                reflects the current thread culture.
+            </summary>
+            <returns> The system ANSI <see cref="T:System.Text.Encoding" />, or <c>null</c> when it cannot be resolved. </returns>
+        </member>
         <member name="M:MsgReader.Outlook.Storage.GetMapiProperty(System.String)">
             <summary>
                 Gets the raw value of the MAPI property.
@@ -4757,6 +4793,13 @@
             </summary>
             <param name="propIdentifier"> The 4 char hexadecimal prop identifier. </param>
             <returns> The value of the MAPI property or null if not found. </returns>
+        </member>
+        <member name="M:MsgReader.Outlook.Storage.ContainsAnsiBodyStream(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>
+                Returns true when the storage has an ANSI body stream.
+            </summary>
+            <param name="entryNames">The stream or storage entry names to inspect.</param>
+            <returns>True when an ANSI body stream is present.</returns>
         </member>
         <member name="M:MsgReader.Outlook.Storage.GetMapiPropertyFromPropertyStream(System.String)">
             <summary>

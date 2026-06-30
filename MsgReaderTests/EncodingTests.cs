@@ -1,6 +1,8 @@
 ﻿using Microsoft.VisualStudio.TestTools.UnitTesting;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using MsgReader.Mime.Decode;
 #pragma warning disable MSTEST0037
 
@@ -92,6 +94,40 @@ namespace MsgReaderTests
                     $"Attachment filename '{att.FileName}' should not contain Unicode replacement character");
                 Assert.IsFalse(string.IsNullOrEmpty(att.FileName), 
                     "Attachment filename should not be empty");
+            }
+        }
+
+        [TestMethod]
+        public void Attachment_FileName_String8_TaggedUtf8_FallsBackToAnsiCodePage()
+        {
+            // This message declares PR_INTERNET_CPID = 65001 (UTF-8) but the PT_STRING8 attachment long
+            // file name actually contains GBK (code page 936) bytes - a real-world inconsistency produced
+            // by some mail clients. Strict UTF-8 decoding yields U+FFFD replacement characters; MsgReader
+            // should fall back to the current culture's ANSI code page (mirroring Outlook) and read the
+            // original name. The culture is forced to zh-CN so the test is deterministic regardless of the
+            // host/CI machine's regional settings.
+            var originalCulture = Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("zh-CN");
+
+                using Stream fileStream = File.OpenRead(Path.Combine("SampleFiles", "EmailWithGbkAttachmentNameTaggedUtf8.msg"));
+                using var msg = new MsgReader.Outlook.Storage.Message(fileStream);
+
+                var attachments = msg.Attachments.OfType<MsgReader.Outlook.Storage.Attachment>().ToList();
+
+                // No attachment name should contain the Unicode replacement character.
+                var garbled = attachments.FirstOrDefault(a => a.FileName.Contains('�'));
+                Assert.IsNull(garbled, $"Attachment filename '{garbled?.FileName}' should not contain the Unicode replacement character");
+
+                // The attachment whose PT_STRING8 long file name holds GBK bytes must be read correctly.
+                const string expected = "测试样本中文附件名称占位用例数据内容补齐字段.docx";
+                Assert.IsTrue(attachments.Any(a => a.FileName == expected),
+                    $"Expected the GBK-named attachment to be decoded as '{expected}'");
+            }
+            finally
+            {
+                Thread.CurrentThread.CurrentCulture = originalCulture;
             }
         }
 

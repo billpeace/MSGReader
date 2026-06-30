@@ -24,6 +24,8 @@
 // THE SOFTWARE.
 //
 
+using MsgReader.Helpers;
+using OpenMcdf;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -31,8 +33,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using MsgReader.Helpers;
-using OpenMcdf;
 
 // ReSharper disable MemberCanBePrivate.Global
 
@@ -98,7 +98,7 @@ public partial class Storage : IDisposable
     ///     It will contain null when the codepage could not be read from the <see cref="Storage.Message" />
     /// </summary>
     private Encoding _messageCodepage;
-    
+
     /// <summary>
     ///     Indicates whether this storage contains an ANSI body stream.
     /// </summary>
@@ -109,6 +109,12 @@ public partial class Storage : IDisposable
     ///     doesn't have its own codepage property (e.g., for attachments)
     /// </summary>
     private Encoding _parentMessageCodepage;
+
+    /// <summary>
+    ///     The Unicode replacement character that a decoder emits for byte sequences that are invalid in the
+    ///     chosen <see cref="Encoding" />. Used to detect a wrongly declared code page for PT_STRING8 streams.
+    /// </summary>
+    private const char ReplacementCharacter = '�';
     #endregion
 
     #region Properties
@@ -205,7 +211,7 @@ public partial class Storage : IDisposable
         _subStorageStatistics = new Dictionary<string, OpenMcdf.Storage>();
         FileAccess = fileAccess;
 
-        switch(FileAccess)
+        switch (FileAccess)
         {
             case FileAccess.Read:
                 _compoundFile = RootStorage.OpenRead(storageFilePath);
@@ -235,7 +241,7 @@ public partial class Storage : IDisposable
         FileAccess = fileAccess;
         _leaveStreamOpen = leaveStreamOpen;
 
-        switch(FileAccess)
+        switch (FileAccess)
         {
             case FileAccess.Read:
                 _compoundFile = RootStorage.Open(storageStream, leaveStreamOpen ? StorageModeFlags.LeaveOpen : StorageModeFlags.None);
@@ -367,6 +373,72 @@ public partial class Storage : IDisposable
         // Remove null termination chars when they exist
         return streamContent.Replace("\0", string.Empty);
     }
+
+    /// <summary>
+    ///     Gets a <see cref="PropertyType.PT_STRING8" /> (ANSI) stream as a string, decoding it with the
+    ///     <see cref="MessageCodePage" />.
+    /// </summary>
+    /// <remarks>
+    ///     Some producers tag a message as UTF-8 (<c>PR_INTERNET_CPID</c> = 65001) while the PT_STRING8 streams
+    ///     actually contain bytes in their own ANSI/DBCS code page (e.g. GBK). Strict UTF-8 decoding then yields
+    ///     U+FFFD replacement characters. Outlook ignores the unreliable code page in that situation and falls back
+    ///     to the system ANSI code page; this method mirrors that behaviour so such file names / display names are
+    ///     read correctly. The fallback is only applied when it produces a result without replacement characters,
+    ///     so well-formed messages are never affected.
+    /// </remarks>
+    /// <param name="streamName"> Name of the stream to get string data for. </param>
+    /// <returns> The data in the specified stream as a string. </returns>
+    private string GetString8StreamAsString(string streamName)
+    {
+        var encoding = MessageCodePage;
+        var result = GetStreamAsString(streamName, encoding);
+
+        if (result == null || result.IndexOf(ReplacementCharacter) < 0)
+            return result;
+
+        var ansiEncoding = ResolveSystemAnsiEncoding();
+        if (ansiEncoding == null || ansiEncoding.CodePage == encoding.CodePage)
+            return result;
+
+        var fallback = GetStreamAsString(streamName, ansiEncoding);
+        if (fallback != null && fallback.IndexOf(ReplacementCharacter) < 0)
+        {
+            Logger.WriteToLog(
+                $"Stream '{streamName}' decoded with code page '{encoding.CodePage}' produced replacement " +
+                $"characters; fell back to system ANSI code page '{ansiEncoding.CodePage}'");
+            return fallback;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    ///     Resolves the ANSI code page <see cref="Encoding" /> of the current culture. Note that on .NET (Core)
+    ///     <see cref="Encoding.Default" /> always returns UTF-8 and therefore cannot be used here; the ANSI code
+    ///     page is taken from <see cref="TextInfo.ANSICodePage" /> instead. Resolved on each use so that it
+    ///     reflects the current thread culture.
+    /// </summary>
+    /// <returns> The system ANSI <see cref="Encoding" />, or <c>null</c> when it cannot be resolved. </returns>
+    private static Encoding ResolveSystemAnsiEncoding()
+    {
+        try
+        {
+            var codePage = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
+            // 0 / 1200 (UTF-16) / 65001 (UTF-8) are not single-byte ANSI code pages worth falling back to.
+            if (codePage > 0 && codePage != 1200 && codePage != 65001)
+                return Encoding.GetEncoding(codePage);
+        }
+        catch (NotSupportedException)
+        {
+            // The legacy code page provider (System.Text.Encoding.CodePages) is not registered.
+        }
+        catch (ArgumentException)
+        {
+            // The code page is not supported on this platform.
+        }
+
+        return null;
+    }
     #endregion
 
     #region GetMapiProperty
@@ -412,8 +484,8 @@ public partial class Storage : IDisposable
         Logger.WriteToLog("Getting named properties");
 
         return (from namedProperty in _namedProperties
-            where namedProperty.HasStringIdentifier
-            select namedProperty.PropertyIdentifier).ToList();
+                where namedProperty.HasStringIdentifier
+                select namedProperty.PropertyIdentifier).ToList();
     }
     #endregion
 
@@ -503,7 +575,8 @@ public partial class Storage : IDisposable
                 return null;
 
             case PropertyType.PT_STRING8:
-                return GetStreamAsString(containerName, MessageCodePage);
+                //return GetStreamAsString(containerName, MessageCodePage);
+                return GetString8StreamAsString(containerName);
 
             case PropertyType.PT_UNICODE:
                 return GetStreamAsString(containerName, Encoding.Unicode);
@@ -735,7 +808,7 @@ public partial class Storage : IDisposable
     private const int PropertyEntrySize = 16;
     private const int PropertyValueOffset = 8;
     private const int Int32Size = 4;
-    
+
     /// <summary>
     ///     Updates the value of a PT_LONG (int32) MAPI property in the properties stream.
     ///     This method modifies the property value in-place if it exists.
@@ -747,50 +820,50 @@ public partial class Storage : IDisposable
     protected static bool UpdateMapiPropertyInt32InStream(CfbStream propertiesStream, string propIdentifier, int value)
     {
         Logger.WriteToLog($"Updating mapi property Int32 with id '{propIdentifier}' to value '{value}'");
-        
+
         // Read the properties stream
         propertiesStream.Position = 0;
         using var memoryStream = new MemoryStream();
         propertiesStream.CopyTo(memoryStream);
         var propBytes = memoryStream.ToArray();
-        
+
         // Property stream header size (can be either 32 or 24 bytes depending on version)
         var headerSize = MapiTags.PropertiesStreamHeaderTop;
-        
+
         // Iterate over property stream in PropertyEntrySize byte chunks starting from end of header
         // Ensure we have enough bytes remaining for a complete property entry
         for (var i = headerSize; i + PropertyEntrySize <= propBytes.Length; i += PropertyEntrySize)
         {
             // Get property type located in the 1st and 2nd bytes as an unsigned short value
             var propType = (PropertyType)BitConverter.ToUInt16(propBytes, i);
-            
+
             // Get property identifier located in 3rd and 4th bytes as a hexadecimal string
             var propIdent = new[] { propBytes[i + 3], propBytes[i + 2] };
             var propIdentString = BitConverter.ToString(propIdent).Replace("-", string.Empty);
-            
+
             // If this is not the property being updated, continue to next property
             if (propIdentString != propIdentifier) continue;
-            
+
             // Verify it's a PT_LONG property
             if (propType != PropertyType.PT_LONG)
             {
                 Logger.WriteToLog($"Property '{propIdentifier}' found but type is {propType}, not PT_LONG");
                 return false;
             }
-            
+
             // Update the value at PropertyValueOffset
             var valueBytes = BitConverter.GetBytes(value);
             Buffer.BlockCopy(valueBytes, 0, propBytes, i + PropertyValueOffset, Int32Size);
-            
+
             // Write the updated bytes back to the stream
             propertiesStream.Position = 0;
             propertiesStream.SetLength(propBytes.Length);
             propertiesStream.Write(propBytes, 0, propBytes.Length);
-            
+
             Logger.WriteToLog($"Successfully updated property '{propIdentifier}' to value '{value}'");
             return true;
         }
-        
+
         Logger.WriteToLog($"Property '{propIdentifier}' not found in properties stream");
         return false;
     }
@@ -806,49 +879,49 @@ public partial class Storage : IDisposable
     protected static bool UpdateMapiPropertyBoolInStream(CfbStream propertiesStream, string propIdentifier, bool value)
     {
         Logger.WriteToLog($"Updating mapi property Bool with id '{propIdentifier}' to value '{value}'");
-        
+
         // Read the properties stream
         propertiesStream.Position = 0;
         using var memoryStream = new MemoryStream();
         propertiesStream.CopyTo(memoryStream);
         var propBytes = memoryStream.ToArray();
-        
+
         // Property stream header size (can be either 32 or 24 bytes depending on version)
         var headerSize = MapiTags.PropertiesStreamHeaderTop;
-        
+
         // Iterate over property stream in PropertyEntrySize byte chunks starting from end of header
         // Ensure we have enough bytes remaining for a complete property entry
         for (var i = headerSize; i + PropertyEntrySize <= propBytes.Length; i += PropertyEntrySize)
         {
             // Get property type located in the 1st and 2nd bytes as an unsigned short value
             var propType = (PropertyType)BitConverter.ToUInt16(propBytes, i);
-            
+
             // Get property identifier located in 3rd and 4th bytes as a hexadecimal string
             var propIdent = new[] { propBytes[i + 3], propBytes[i + 2] };
             var propIdentString = BitConverter.ToString(propIdent).Replace("-", string.Empty);
-            
+
             // If this is not the property being updated, continue to next property
             if (propIdentString != propIdentifier) continue;
-            
+
             // Verify it's a PT_BOOLEAN property
             if (propType != PropertyType.PT_BOOLEAN)
             {
                 Logger.WriteToLog($"Property '{propIdentifier}' found but type is {propType}, not PT_BOOLEAN");
                 return false;
             }
-            
+
             // Update the value at PropertyValueOffset (boolean is stored as a byte)
             propBytes[i + PropertyValueOffset] = value ? (byte)1 : (byte)0;
-            
+
             // Write the updated bytes back to the stream
             propertiesStream.Position = 0;
             propertiesStream.SetLength(propBytes.Length);
             propertiesStream.Write(propBytes, 0, propBytes.Length);
-            
+
             Logger.WriteToLog($"Successfully updated property '{propIdentifier}' to value '{value}'");
             return true;
         }
-        
+
         Logger.WriteToLog($"Property '{propIdentifier}' not found in properties stream");
         return false;
     }
@@ -861,7 +934,7 @@ public partial class Storage : IDisposable
     public void Dispose()
     {
         if (_compoundFile == null) return;
-        
+
         try
         {
             if (!_leaveStreamOpen)
